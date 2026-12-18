@@ -111,6 +111,12 @@ To play a reply of any length:
 
 The daemon doesn't report what it has played, so your own pacing tells you how much of an interrupted reply the other person heard.
 
+## Request a larger outgoing picture
+
+The daemon normally negotiates up to 640 × 480 at 15 fps. Start it with `WX_CALL_HD_VIDEO=1` to advertise a send ceiling of 1920 × 1080 at 15 fps in `hello.videoCapabilities`. Request both `maxWidth` and `maxHeight` in the `video` object of `call.ready`, for example 1280 × 720 for a shared window. Omitted dimensions still default to 640 and 480. The receive negotiation ceiling stays at 640 × 480.
+
+Check the format of each track in `media.ready`. When transcoding HD video for the sender, the daemon fits the long and short edges after rotation. For example, a portrait frame can be 720 × 1280 on a 1280 × 720 track. For passthrough, encode your frames to fit those limits yourself. Keep each frame within the 512 KiB payload limit. Larger pictures can use more CPU and bandwidth. The receiving device may display a smaller picture.
+
 ## Receive tracks and video keyframes
 
 A conference has one receive track per participant, with a `participantId` that

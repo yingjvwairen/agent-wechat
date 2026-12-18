@@ -15,5 +15,13 @@ pub mod authority;
 pub(crate) mod native;
 pub mod sync_clock;
 
+fn video_bitrate_kbps(width: u16, height: u16) -> u32 {
+    match width.max(height) {
+        0..=640 => 500,
+        641..=1280 => 2000,
+        _ => 3500,
+    }
+}
+
 #[doc(hidden)]
 pub mod pcm_envelope;

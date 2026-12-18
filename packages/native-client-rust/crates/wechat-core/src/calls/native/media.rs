@@ -1209,11 +1209,14 @@ fn tx_wire_rotation(flags: u16) -> VideoRotation {
 }
 
 fn tx_transcode_dimensions(format: CallVideoFormat) -> (u16, u16) {
-    // Outgoing wire frames are always rotated 90° CCW relative to the upright negotiated
-    // `(max_width, max_height)` regardless of whether the client or daemon performed the
-    // quarter turn, so preserve the negotiated long edge in both axes.
-    let max_edge = format.max_width.max(format.max_height).clamp(64, 1080);
-    (max_edge, max_edge)
+    // The encoder may already have applied the wire quarter turn. Fit both orientations.
+    let long = format.max_width.max(format.max_height).clamp(64, 1920);
+    if format.max_width <= 640 && format.max_height <= 480 {
+        // Keep the existing square bounds for standard senders.
+        return (long, long);
+    }
+    let short = format.max_width.min(format.max_height).clamp(64, 1080);
+    (long, short)
 }
 
 fn contains_idr_nalu(codec: VideoCodec, annexb: &[u8]) -> bool {
@@ -1391,6 +1394,10 @@ pub(super) fn spawn_video_tx_bridge(
             let codec_matches_wire =
                 send_format.mode == CallVideoMode::Passthrough && send_format.codec == wire_codec;
             let src_codec = to_video_codec(send_format.codec);
+            let bitrate_kbps = send_format.bitrate_kbps.unwrap_or_else(|| {
+                crate::calls::video_bitrate_kbps(send_format.max_width, send_format.max_height)
+            });
+            let kbps = u16::try_from(bitrate_kbps).unwrap_or(500);
             let dst_codec = to_video_codec(wire_codec);
             let mut transcoder: Option<VideoTranscoder> = None;
             let mut transcoder_gen = 0u32;
@@ -1447,8 +1454,7 @@ pub(super) fn spawn_video_tx_bridge(
                             codec: wire,
                             timestamp_ms: ts_ms,
                             fps: send_format.max_fps,
-                            kbps: u16::try_from(send_format.bitrate_kbps.unwrap_or(500))
-                                .unwrap_or(500),
+                            kbps,
                             annexb: out.bytes,
                         });
                     }
@@ -1499,8 +1505,7 @@ pub(super) fn spawn_video_tx_bridge(
                                 codec: wire,
                                 timestamp_ms: ts_ms,
                                 fps: send_format.max_fps,
-                                kbps: u16::try_from(send_format.bitrate_kbps.unwrap_or(500))
-                                    .unwrap_or(500),
+                                kbps,
                                 annexb: payload,
                             });
                             continue;
@@ -1520,8 +1525,7 @@ pub(super) fn spawn_video_tx_bridge(
                                     codec: wire,
                                     timestamp_ms: ts_ms,
                                     fps: send_format.max_fps,
-                                    kbps: u16::try_from(send_format.bitrate_kbps.unwrap_or(500))
-                                        .unwrap_or(500),
+                                    kbps,
                                     annexb: item.request.payload,
                                 });
                             }
@@ -1570,13 +1574,13 @@ pub(super) fn spawn_video_tx_bridge(
                         }
                         if transcoder.is_none() {
                             let (width, height) = tx_transcode_dimensions(send_format);
-                            match VideoTranscoder::start(TranscodeConfig {
+                            match VideoTranscoder::start_oriented(TranscodeConfig {
                                 from: src_codec,
                                 to: dst_codec,
                                 width,
                                 height,
                                 fps: send_format.max_fps,
-                                bitrate_kbps: send_format.bitrate_kbps.unwrap_or(500),
+                                bitrate_kbps,
                                 rotation: needed_rotation,
                             }) {
                                 Ok(enc) => {
@@ -1592,10 +1596,7 @@ pub(super) fn spawn_video_tx_bridge(
                                             codec: wire,
                                             timestamp_ms: ts_ms,
                                             fps: send_format.max_fps,
-                                            kbps: u16::try_from(
-                                                send_format.bitrate_kbps.unwrap_or(500),
-                                            )
-                                            .unwrap_or(500),
+                                            kbps,
                                             annexb: item.request.payload,
                                         });
                                     }
@@ -1625,8 +1626,7 @@ pub(super) fn spawn_video_tx_bridge(
                                     codec: wire,
                                     timestamp_ms: out_ts_ms,
                                     fps: send_format.max_fps,
-                                    kbps: u16::try_from(send_format.bitrate_kbps.unwrap_or(500))
-                                        .unwrap_or(500),
+                                    kbps,
                                     annexb: out.bytes,
                                 });
                             }
@@ -2063,6 +2063,14 @@ mod tests {
             bitrate_kbps: Some(500),
         };
         assert_eq!(tx_transcode_dimensions(fmt), (640, 640));
+        for (max_width, max_height) in [(1280, 720), (1920, 1080)] {
+            let hd = CallVideoFormat {
+                max_width,
+                max_height,
+                ..fmt
+            };
+            assert_eq!(tx_transcode_dimensions(hd), (max_width, max_height));
+        }
     }
 
     #[test]

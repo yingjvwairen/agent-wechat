@@ -320,6 +320,7 @@ enum TranscodeOutputTx {
 pub struct VideoTranscoder {
     ffmpeg: PathBuf,
     config: TranscodeConfig,
+    oriented: bool,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     rx: Option<TranscodeOutputRx>,
@@ -329,6 +330,18 @@ pub struct VideoTranscoder {
 impl VideoTranscoder {
     /// Start a streaming transcoder for `config`.
     pub fn start(config: TranscodeConfig) -> Result<Self> {
+        Self::start_worker(config, false)
+    }
+
+    /// Fit the negotiated long and short edges after rotation.
+    ///
+    /// For example, a 1920 by 1080 budget allows a 1080 by 1920 portrait
+    /// picture without admitting a 1920 by 1920 frame.
+    pub fn start_oriented(config: TranscodeConfig) -> Result<Self> {
+        Self::start_worker(config, config.width != config.height)
+    }
+
+    fn start_worker(config: TranscodeConfig, oriented: bool) -> Result<Self> {
         ensure!(
             config.from != config.to || config.rotation != VideoRotation::Deg0,
             "Pass-through codecs without rotation must not spawn a transcoder"
@@ -348,10 +361,11 @@ impl VideoTranscoder {
         let ffmpeg = caps
             .ffmpeg_path
             .context("FFmpeg binary unavailable for video transcoding")?;
-        let (child, stdin, rx, reader) = spawn_worker(&ffmpeg, config)?;
+        let (child, stdin, rx, reader) = spawn_worker(&ffmpeg, config, oriented)?;
         Ok(Self {
             ffmpeg,
             config,
+            oriented,
             child: Some(child),
             stdin: Some(stdin),
             rx: Some(rx),
@@ -430,7 +444,7 @@ impl VideoTranscoder {
     /// with inline parameter sets (`VPS`/`SPS`/`PPS` + `IDR`).
     pub fn request_keyframe(&mut self) -> Result<()> {
         self.shutdown_worker();
-        let (child, stdin, rx, reader) = spawn_worker(&self.ffmpeg, self.config)?;
+        let (child, stdin, rx, reader) = spawn_worker(&self.ffmpeg, self.config, self.oriented)?;
         self.child = Some(child);
         self.stdin = Some(stdin);
         self.rx = Some(rx);
@@ -465,6 +479,7 @@ impl Drop for VideoTranscoder {
 fn spawn_worker(
     ffmpeg: &Path,
     config: TranscodeConfig,
+    oriented: bool,
 ) -> Result<(Child, ChildStdin, TranscodeOutputRx, JoinHandle<()>)> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
@@ -529,7 +544,18 @@ fn spawn_worker(
         VideoRotation::Deg180 => "hflip,vflip,",
         VideoRotation::Deg270 => "transpose=2,",
     };
-    let scale = if config.to == VideoCodec::Jpeg {
+    let scale = if oriented {
+        let long = config.width.max(config.height);
+        let short = config.width.min(config.height);
+        let range = if config.to == VideoCodec::Jpeg {
+            ":out_range=full"
+        } else {
+            ""
+        };
+        format!(
+            "{rotate_prefix}scale=w='min(iw,if(gte(iw,ih),{long},{short}))':h='min(ih,if(gte(iw,ih),{short},{long}))':force_original_aspect_ratio=decrease:force_divisible_by=2{range}"
+        )
+    } else if config.to == VideoCodec::Jpeg {
         // Explicitly convert limited-range decoder output to full-range YUV for MJPEG
         // so FFmpeg 7.1/8.0 strict standards compliance never rejects yuv420p frames.
         format!(
@@ -1081,11 +1107,11 @@ mod tests {
         })
         .is_err());
 
-        let mut rot_hevc = VideoTranscoder::start(TranscodeConfig {
+        let mut rot_hevc = VideoTranscoder::start_oriented(TranscodeConfig {
             from: VideoCodec::H265,
             to: VideoCodec::H265,
             width: 320,
-            height: 320,
+            height: 240,
             fps: 15,
             bitrate_kbps: 400,
             rotation: VideoRotation::Deg270,
@@ -1103,6 +1129,7 @@ mod tests {
             !rot_frames.is_empty(),
             "expected rotated HEVC output frames"
         );
+        assert!(rot_frames[0].is_keyframe && rot_frames[0].has_codec_config);
         let mut check_dec = VideoTranscoder::start(TranscodeConfig {
             from: VideoCodec::H265,
             to: VideoCodec::Jpeg,
@@ -1271,6 +1298,35 @@ mod tests {
 
         slot.close();
         assert!(slot.recv().is_none());
+    }
+
+    #[test]
+    fn oriented_transcode_fits_both_edges_after_rotation() {
+        let jpeg = VideoCodec::Jpeg;
+        if !probe_video_capabilities().can_reencode(jpeg, jpeg) {
+            return;
+        }
+        for (w, h, expected) in [
+            (1920, 1080, (720, 1280)),
+            (1080, 1920, (1280, 720)),
+            (1024, 1024, (720, 720)),
+            (320, 240, (240, 320)),
+        ] {
+            let mut worker = VideoTranscoder::start_oriented(TranscodeConfig {
+                from: jpeg,
+                to: jpeg,
+                width: 1280,
+                height: 720,
+                fps: 15,
+                bitrate_kbps: 2000,
+                rotation: VideoRotation::Deg90,
+            })
+            .unwrap();
+            worker.push(&synthetic_test_jpeg(w, h, 0).unwrap()).unwrap();
+            worker.finish_input();
+            let frame = worker.recv().expect("rotated JPEG frame");
+            assert_eq!(jpeg_dimensions(&frame.bytes), Some(expected));
+        }
     }
 
     #[test]
